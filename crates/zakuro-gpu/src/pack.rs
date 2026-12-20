@@ -680,6 +680,15 @@ pub(crate) fn record(data: &[u8], texels: &[[u8; 4]], format: TextureFormat, wid
     }
 }
 
+/// PSMD-port: saves a texture taken straight from a game's files the way a run saves one it draws w/
+/// (ZAKURO_DUMP_TEXTURES), so a pack can be made for pictures b4 the game ever shows them
+pub fn dump_raw(data: &[u8], format: u32, width: u32, height: u32) {
+    let format = TextureFormat::from_raw(format);
+    let texels: Vec<[u8; 4]> =
+        (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| crate::texture::sample_texel(data, format, width, x, y)).collect();
+    record(data, &texels, format, width, height);
+}
+
 /// does ZAKURO_TEXTURE_HASHES or ZAKURO_DUMP_TEXTURES ask for textures
 pub(crate) fn recording() -> bool {
     static RECORDING: OnceLock<bool> = OnceLock::new();

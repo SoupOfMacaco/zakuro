@@ -25,6 +25,9 @@ pub(crate) type Uniforms = [Vec4; FLOAT_UNIFORMS];
 const JUMP: f32 = 0.5;
 const JUMP_PART: f32 = 0.25;
 
+/// PSMD-port: how far a matrix of a palette may be from another slot's of the frame b4 to be that one handed over (see draw)
+const REHOMED: f32 = 0.05;
+
 /// does a component a texture's coords may read step from one round value to another (64ths),
 /// like a sprite's offset into its sheet does, instead of moving like a matrix does
 fn steps(before: f32, now: f32) -> bool {
@@ -96,6 +99,9 @@ pub(crate) struct Interpolation {
     /// the ones it may read for the coords too second
     /// only those move in between, a texture's offset into a sprite sheet or a flag stay as the frame has them
     placing: HashMap<(u64, u32, u16, u16), (u128, u128)>,
+    /// PSMD-port: the rows that moved this frame, as the frame has them, w/ where they are in between: a draw the frame b4
+    /// didn't have moves w/ the ones it shares a row w/ (see along)
+    rows: HashMap<[u32; 4], Vec4>,
     /// this frame's counts, see Matches
     draws: u32,
     matched: u32,
@@ -151,6 +157,13 @@ impl Interpolation {
             .placing
             .entry((vertex.fingerprint(), vertex.entry_point, outputs, coordinates))
             .or_insert_with(|| vertex.uniforms_feeding(outputs, coordinates));
+        let unmatched = match (self.before.get(&key), self.now.get(&key)) {
+            (Some(drawn), Some(now)) => nearest(drawn, place, &now.uniforms[place], placing | shared).is_none(),
+            _ => true,
+        };
+        if unmatched {
+            return self.along(vertex, placing);
+        }
         let drawn = self.before.get_mut(&key)?;
         let now = self.now.get_mut(&key)?;
         let found = nearest(drawn, place, &now.uniforms[place], placing | shared)?;
@@ -162,6 +175,7 @@ impl Interpolation {
             *moved = std::array::from_fn(|i| now[i] - before[i]);
         }
         self.matched += 1;
+        let shared_rows = shared;
         let placed = |uniform: usize| (placing | shared) & (1 << uniform) != 0;
         let shared = |uniform: usize| shared & (1 << uniform) != 0;
         // what moves, the components that changed of the vertex placing uniforms, except steps of those the coords may read
@@ -240,7 +254,9 @@ impl Interpolation {
                     }
                     let nearest = matrices().map(|theirs| (theirs, apart(theirs, own))).min_by(|a, b| a.1.total_cmp(&b.1));
                     if let Some((theirs, apart)) = nearest {
-                        if apart <= JUMP {
+                        // as good as the same matrix, a bush stays put: w/in a jump's reach a bone of a Pokémon turning round
+                        // found the bone next to it, and the head was drawn halfway to where the neck was for a frame
+                        if apart <= REHOMED {
                             for row in 0..3 {
                                 from[own + row] = before[theirs + row];
                                 rehomed[own + row] = true;
@@ -323,7 +339,43 @@ impl Interpolation {
             return None;
         }
         self.moved += 1;
+        let mut uniforms = placing & !shared_rows;
+        while uniforms != 0 {
+            let uniform = uniforms.trailing_zeros() as usize;
+            uniforms &= uniforms - 1;
+            if between[uniform] != now[uniform] {
+                self.rows.insert(now[uniform].map(f32::to_bits), between[uniform]);
+            }
+        }
         Some(between)
+    }
+
+    /// PSMD-port: the uniforms in between of a draw the frame b4 didn't have: its own, w/ each row that places its vertices
+    /// and that a draw drawn in between b4 it this frame has too (the camera's, the same floats in every draw under it)
+    /// where that draw has it in between. Super Mystery Dungeon draws a tile of floor w/ another program and other arrays
+    /// from the step a thing on it comes into view, a draw w/o a match: drawn as the frame has it, where the camera is at
+    /// the end of the frame, it stood half a frame's move off the tiles around it, a dark line of what's below along its
+    /// edge for a 60th of a second, at every step that brought one in. None when it shares no row, it stays as it is
+    fn along(&mut self, vertex: &ShaderUnit, placing: u128) -> Option<Box<Uniforms>> {
+        if !off("ALONG") || self.rows.is_empty() {
+            return None;
+        }
+        let now = &*vertex.float_uniforms;
+        let mut between: Option<Box<Uniforms>> = None;
+        let mut uniforms = placing;
+        while uniforms != 0 {
+            let uniform = uniforms.trailing_zeros() as usize;
+            uniforms &= uniforms - 1;
+            if let Some(row) = self.rows.get(&now[uniform].map(f32::to_bits)) {
+                let between = between.get_or_insert_with(|| {
+                    let mut all = self.spare.take().unwrap_or_else(|| Box::new([[0.0; 4]; FLOAT_UNIFORMS]));
+                    *all = *now;
+                    all
+                });
+                between[uniform] = *row;
+            }
+        }
+        between
     }
 
     /// takes back the uniforms draw gave
@@ -333,6 +385,7 @@ impl Interpolation {
 
     /// the frame's done, its draws are the ones the next frame's match, plus how they matched the frame b4's
     pub(crate) fn frame_done(&mut self) -> Matches {
+        self.rows.clear();
         let matches = Matches { draws: self.draws, matched: self.matched, moved: self.moved, jumped: self.jumped, jumping: self.jumping };
         let mut older = std::mem::replace(&mut self.before, std::mem::take(&mut self.now));
         for drawn in self.before.values_mut() {

@@ -1073,6 +1073,76 @@ fn generic_keys(shades: bool) -> Vec<PipelineKey> {
     keys
 }
 
+/// PSMD-port: a mask (a gray texture, its shape in its alpha or its brightness) n times its size,
+/// scaled w/ a Catmull-Rom filter, RGBA8 rows from the top like the texels
+/// one w/ hard edges, like the glyphs of a font, gets them steepened after, which draws text crisp far above
+/// the console's res; one that fades slowly, a shadow or a glow, stays as smooth as it was
+fn grow_mask(texels: &[[u8; 4]], width: usize, height: usize, n: usize) -> Vec<u8> {
+    let weights = |t: f32| {
+        let (t2, t3) = (t * t, t * t * t);
+        [-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2]
+    };
+    // where an output texel reads from, the first of its four texels and their weights
+    let taps = |size: usize| -> Vec<(isize, [f32; 4])> {
+        (0..size * n)
+            .map(|at| {
+                let position = (at as f32 + 0.5) / n as f32 - 0.5;
+                let first = position.floor();
+                (first as isize - 1, weights(position - first))
+            })
+            .collect()
+    };
+    let (wide, high) = (width * n, height * n);
+    let (across, down) = (taps(width), taps(height));
+    // brightness and alpha, across first
+    let mut rows = vec![[0f32; 2]; wide * height];
+    for y in 0..height {
+        let row = &texels[y * width..(y + 1) * width];
+        for (x, (first, weight)) in across.iter().enumerate() {
+            let mut sum = [0f32; 2];
+            for (tap, weight) in weight.iter().enumerate() {
+                let texel = row[(first + tap as isize).clamp(0, width as isize - 1) as usize];
+                sum[0] += texel[0] as f32 * weight;
+                sum[1] += texel[3] as f32 * weight;
+            }
+            rows[y * wide + x] = sum;
+        }
+    }
+    // the shape is in the alpha when that changes, in the brightness otherwise
+    let shape = if texels.iter().any(|t| t[3] != texels[0][3]) { 3 } else { 0 };
+    // how steep the shape's edges are, the mean step between neighbours where there's any
+    let (mut steps, mut edges) = (0u64, 0u64);
+    for row in texels.chunks_exact(width) {
+        for pair in row.windows(2) {
+            let step = pair[0][shape].abs_diff(pair[1][shape]) as u64;
+            if step != 0 {
+                steps += step;
+                edges += 1;
+            }
+        }
+    }
+    let hard = edges != 0 && steps as f32 / edges as f32 > 0.2 * 255.0;
+    let steepen = |value: f32, shaped: bool| {
+        let value = value / 255.0;
+        let value = if shaped && hard { (value - 0.5) * 2.5 + 0.5 } else { value };
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    let mut out = vec![0u8; wide * high * 4];
+    for (y, (first, weight)) in down.iter().enumerate() {
+        for x in 0..wide {
+            let mut sum = [0f32; 2];
+            for (tap, weight) in weight.iter().enumerate() {
+                let value = rows[(first + tap as isize).clamp(0, height as isize - 1) as usize * wide + x];
+                sum[0] += value[0] * weight;
+                sum[1] += value[1] * weight;
+            }
+            let gray = steepen(sum[0], shape == 0);
+            out[(y * wide + x) * 4..][..4].copy_from_slice(&[gray, gray, gray, steepen(sum[1], shape == 3)]);
+        }
+    }
+    out
+}
+
 /// what the PICA's blend function register asks for
 fn blend_equation(config: u32) -> vk::ColorBlendEquationEXT {
     let factor = |raw: u32| {
@@ -1090,9 +1160,16 @@ fn blend_equation(config: u32) -> vk::ColorBlendEquationEXT {
             vk::BlendOp::from_raw((raw & 7) as i32)
         }
     };
+    // PSMD-port: the PICA200 weighs both sides by their factors for min and max too, Vulkan's MIN and MAX don't.
+    // a max w/ factors is drawn as an add w/ them: the same whenever one side comes out zero, like a faded
+    // drawing over a cleared buffer (Super Mystery Dungeon's stairs under a Pokemon), and close otherwise
+    let weighed = |raw: u32, source: u32, dest: u32| {
+        let plain = source & 0xF == 1 && dest & 0xF == 1;
+        if raw & 7 == 4 && !plain { vk::BlendOp::ADD } else { equation(raw) }
+    };
     vk::ColorBlendEquationEXT::default()
-        .color_blend_op(equation(config))
-        .alpha_blend_op(equation(config >> 8))
+        .color_blend_op(weighed(config, config >> 16, config >> 20))
+        .alpha_blend_op(weighed(config >> 8, config >> 24, config >> 28))
         .src_color_blend_factor(factor(config >> 16))
         .dst_color_blend_factor(factor(config >> 20))
         .src_alpha_blend_factor(factor(config >> 24))
@@ -2780,24 +2857,51 @@ impl Hardware {
         }
         self.mark(Work::Upload, false);
         self.end_rendering();
+        // PSMD-port: drawing above the console's res, small one-size textures (text, portraits, the HUD) are
+        // scaled up w/ xBRZ first, so they don't show as blocks or blur next to the sharp 3D. PSMD_XBRZ=0 turns it off
+        let grow: u32 = if self.scale > 1
+            && bound.levels == 1
+            && bound.width >= 8
+            && bound.height >= 8
+            && bound.width * bound.height <= 512 * 512
+            && std::env::var("PSMD_XBRZ").map_or(true, |v| v != "0")
+        {
+            if self.scale >= 3 { 4 } else { 2 }
+        } else {
+            1
+        };
+        let grown: Option<Vec<u8>> = (grow > 1).then(|| {
+            let texels = &bound.texels[..(bound.width * bound.height) as usize];
+            // a gray texture is a mask, text most of all: xBRZ leaves its soft edges as steps, so it's scaled smoothly instead
+            if texels.iter().all(|t| t[0] == t[1] && t[1] == t[2]) {
+                grow_mask(texels, bound.width as usize, bound.height as usize, grow as usize)
+            } else {
+                xbrz::scale_rgba(texels.as_flattened(), bound.width as usize, bound.height as usize, grow as usize)
+            }
+        });
         let image = self.image_levels(
-            bound.width,
-            bound.height,
+            bound.width * grow,
+            bound.height * grow,
             bound.levels,
             COLOR_FORMAT,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
             vk::ImageAspectFlags::COLOR,
         )?;
-        let size = bound.texels.len() as u64 * 4;
+        let size = grown.as_ref().map_or(bound.texels.len() as u64 * 4, |bytes| bytes.len() as u64);
         let offset = self.stage(size, 16)?;
         let staging = self.ring(offset, size);
-        for (out, texel) in staging.as_chunks_mut::<4>().0.iter_mut().zip(bound.texels.iter()) {
-            *out = *texel;
+        match &grown {
+            Some(bytes) => staging[..bytes.len()].copy_from_slice(bytes),
+            None => {
+                for (out, texel) in staging.as_chunks_mut::<4>().0.iter_mut().zip(bound.texels.iter()) {
+                    *out = *texel;
+                }
+            }
         }
         // the sizes one after the other, each half the last
         let regions: Vec<vk::BufferImageCopy> = (0..bound.levels)
             .scan(offset, |start, level| {
-                let (width, height) = (bound.width >> level, bound.height >> level);
+                let (width, height) = ((bound.width * grow) >> level, (bound.height * grow) >> level);
                 let region = vk::BufferImageCopy::default()
                     .buffer_offset(*start)
                     .image_subresource(
@@ -2946,7 +3050,8 @@ impl Hardware {
         let filter = |linear: bool| if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let between = if filtering.between { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST };
         let info = vk::SamplerCreateInfo::default()
-            .mag_filter(filter(filtering.magnify))
+            // PSMD-port: above the console's res a magnified texture is blended, never blocks
+            .mag_filter(filter(filtering.magnify || self.scale > 1))
             .min_filter(filter(filtering.minify))
             .mipmap_mode(between)
             .mip_lod_bias((filtering.bias as f32 / 256.0).clamp(-self.max_bias, self.max_bias))

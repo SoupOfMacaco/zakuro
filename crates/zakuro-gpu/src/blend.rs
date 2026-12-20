@@ -33,9 +33,10 @@ impl Equation {
             Equation::Add => s + d,
             Equation::Subtract => s - d,
             Equation::ReverseSubtract => d - s,
-            // min and max ignore the factors, like in OpenGL
-            Equation::Min => source.min(dest),
-            Equation::Max => source.max(dest),
+            // PSMD-port: unlike OpenGL the PICA200 weighs both sides by their factors for min and max too,
+            // Super Mystery Dungeon fades the stairs under a Pokemon w/ max and a constant alpha
+            Equation::Min => s.min(d),
+            Equation::Max => s.max(d),
         }
         .clamp(0.0, 1.0)
     }

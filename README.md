@@ -1,3 +1,13 @@
+> **Bifurcación para [PSMD-3DS-Recomp](https://github.com/SoupOfMacaco/PSMD-3DS-Recomp).** Este repositorio es una copia de
+> [fearkov/zakuro](https://github.com/fearkov/zakuro) (MIT), todo el mérito del runtime es de su autor. La rama `psmd` añade,
+> marcado en el código con `PSMD-port`:
+> - disposición "pantalla superior grande" que llena la altura de la ventana, con la inferior en la esquina;
+> - ampliado de texturas 2D al dibujar por encima de la resolución de la consola: xBRZ para imágenes y Catmull-Rom con
+>   bordes afilados para máscaras y texto;
+> - ecuaciones de mezcla mínimo/máximo con factores, como en la PICA200.
+>
+> El ampliado usa [xbrz-rs](https://github.com/bell345/xbrz-rs) (GPL-3.0-only), así que los binarios de esta rama quedan bajo GPL-3.0.
+
 # Zakuro
 
 A WIP HLE Nintendo 3DS emulator written in Rust that uses ahead-of-time (AOT) recompilation instead of a JIT.

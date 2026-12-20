@@ -3213,7 +3213,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
              target 0x{target_addr:08X} {target_width}x{target_height} {target_format:?}, \
              texture={} first vertex clip={:?} screen(x,y,inv_w)={first_screen:?}, depth/color \
              mask 0x{:08X}, color op 0x{:08X}, blend 0x{:08X}, depth map {:?}, tev0 {:08X?}, \
-             tev1 {:08X?}, tev buffer 0x{:08X}",
+             tev1 {:08X?}, tev buffer 0x{:08X}, blend color 0x{:08X}, alpha test 0x{:08X}, tev2-5 {:08X?} {:08X?} {:08X?} {:08X?}",
             stats.written,
             stats.depth_failed,
             stats.stencil_failed,
@@ -3227,6 +3227,12 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             &registers[0x0C0..0x0C5],
             &registers[0x0C8..0x0CD],
             registers[0x0E0],
+            registers[0x103],
+            registers[0x104],
+            &registers[0x0D0..0x0D5],
+            &registers[0x0D8..0x0DD],
+            &registers[0x0F0..0x0F5],
+            &registers[0x0F8..0x0FD],
         );
     }
 

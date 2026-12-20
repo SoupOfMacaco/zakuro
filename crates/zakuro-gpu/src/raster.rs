@@ -1120,6 +1120,18 @@ pub(crate) fn placing_outputs(registers: &[u32]) -> (u16, u16) {
     (placing, coordinates)
 }
 
+/// PSMD-port: the output register and component behind each of the clip position's x, y, z and w
+pub(crate) fn position_slots(registers: &[u32]) -> Option<[(usize, usize); 4]> {
+    let map = read_output_map(registers);
+    let mask = registers[REG_VS_OUTPUT_MASK] & 0xFFFF;
+    let register = |attribute: usize| (0..shader::OUTPUT_REGISTERS).filter(|r| mask == 0 || mask & (1 << r) != 0).nth(attribute);
+    let mut slots = [(0, 0); 4];
+    for (slot, (attribute, component)) in slots.iter_mut().zip(map.position) {
+        *slot = (register(attribute)?, component);
+    }
+    Some(slots)
+}
+
 /// the semantics output_semantics worked out for the last draw,
 /// and the registers they came from (the output map and mask), draws mostly keep those
 #[cfg(feature = "vulkan")]

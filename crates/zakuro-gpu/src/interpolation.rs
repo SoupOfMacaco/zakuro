@@ -195,10 +195,93 @@ impl Interpolation {
             shared(uniform) && moving.contains(&true) && !(0..4).any(|i| moving[i] && jumps(before[i], now[i], moved_before[i]))
         });
         let mut torn = false;
-        let uniforms = between.iter_mut().zip(before.iter()).zip(now.iter()).zip(moved_before.iter());
+        // PSMD-port: the uniforms that move come in runs, one next to another, a matrix each or a few of them, and a run w/ a
+        // jump in it stays as the frame has it while the rest still move: a chunk of floor handed another tile's place
+        // (its own matrix jumps) is drawn there under the camera halfway (the camera's matrix moves on), where the tiles
+        // around it are drawn, instead of as the frame has it w/ a gap to them, a sliver of what's below at every step
+        // a draw where every run jumped is the one that jumped, like b4
+        let mut kept = [false; FLOAT_UNIFORMS];
+        let mut any_moves = false;
+        let mut run = 0;
+        while run < FLOAT_UNIFORMS {
+            let changes = |uniform: usize| (0..4).any(|i| moves(uniform, before[uniform][i], now[uniform][i]));
+            if !changes(run) || shared(run) {
+                run += 1;
+                continue;
+            }
+            let end = (run..FLOAT_UNIFORMS).find(|&uniform| !changes(uniform) || shared(uniform)).unwrap_or(FLOAT_UNIFORMS);
+            let jumps_in_it = (run..end).any(|uniform| {
+                (0..4).any(|i| moves(uniform, before[uniform][i], now[uniform][i]) && jumps(before[uniform][i], now[uniform][i], moved_before[uniform][i]))
+            });
+            kept[run..end].fill(jumps_in_it && off("RUNS"));
+            any_moves |= !jumps_in_it;
+            run = end;
+        }
+        // PSMD-port: a matrix of a palette that jumps may be another slot's of the frame b4: a draw of several bushes, a
+        // matrix each, has them handed round its slots at a step (Super Mystery Dungeon), each bush where it was and in
+        // another slot. Its three rows then move on from that slot's instead of jumping from their own, and it's no jump:
+        // counted as one, some 65 of them at once, the frame wasn't smooth and its picture in between was left out
+        let mut from = *before;
+        let mut rehomed = [false; FLOAT_UNIFORMS];
+        if off("REHOME") {
+            if let Some(first) = (0..FLOAT_UNIFORMS).find(|&uniform| shared(uniform)) {
+                let matrices = || (first..FLOAT_UNIFORMS - 2).step_by(3).take_while(|&row| (row..row + 3).all(|row| shared(row)));
+                let apart = |theirs: usize, own: usize| {
+                    (0..3).flat_map(|row| (0..4).map(move |i| (row, i))).map(|(row, i)| (before[theirs + row][i] - now[own + row][i]).abs()).fold(0.0f32, |most, apart| {
+                        if apart.is_nan() { f32::INFINITY } else { most.max(apart) }
+                    })
+                };
+                for own in matrices() {
+                    let jumps_here = (own..own + 3).any(|row| {
+                        (0..4).any(|i| moves(row, before[row][i], now[row][i]) && jumps(before[row][i], now[row][i], moved_before[row][i]))
+                    });
+                    if !jumps_here {
+                        continue;
+                    }
+                    let nearest = matrices().map(|theirs| (theirs, apart(theirs, own))).min_by(|a, b| a.1.total_cmp(&b.1));
+                    if let Some((theirs, apart)) = nearest {
+                        if apart <= JUMP {
+                            for row in 0..3 {
+                                from[own + row] = before[theirs + row];
+                                rehomed[own + row] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // PSMD-port: a palette that jumps is nothing to a draw that doesn't read it: Super Mystery Dungeon's bushes are drawn
+        // w/ the program its Pokémon are, the palette still the last Pokémon's, and when that one turned round at a step
+        // every bush counted as a jump, the frame wasn't smooth and its picture in between was left out, a hitch at each step
+        // w/ the palette of the frame b4 a made up vertex lands where it does w/ this frame's: left as the frame has it
+        let palette_jumps = (0..FLOAT_UNIFORMS).any(|uniform| {
+                shared(uniform)
+                    && !rehomed[uniform]
+                    && (0..4).any(|i| moves(uniform, from[uniform][i], now[uniform][i]) && jumps(from[uniform][i], now[uniform][i], moved_before[uniform][i]))
+            });
+        let unread = palette_jumps && off("UNREAD") && {
+            let old: Uniforms = std::array::from_fn(|uniform| if shared(uniform) { before[uniform] } else { now[uniform] });
+            match (placed_with(registers, vertex, now), placed_with(registers, vertex, &old)) {
+                (Some(own), Some(old)) => own == old,
+                _ => false,
+            }
+        };
+        let uniforms = between.iter_mut().zip(from.iter()).zip(now.iter()).zip(moved_before.iter());
         for (uniform, (((out, before), now), moved_before)) in uniforms.enumerate() {
+            if unread && shared(uniform) {
+                *out = *now;
+                continue;
+            }
             let moving: [bool; 4] = std::array::from_fn(|i| moves(uniform, before[i], now[i]));
-            let jumping: [bool; 4] = std::array::from_fn(|i| moving[i] && jumps(before[i], now[i], moved_before[i]));
+            let jumping: [bool; 4] = std::array::from_fn(|i| !rehomed[uniform] && moving[i] && jumps(before[i], now[i], moved_before[i]));
+            if kept[uniform] {
+                if !any_moves {
+                    jumped = true;
+                    break;
+                }
+                *out = *now;
+                continue;
+            }
             if jumping.contains(&true) {
                 // one that only places the vertices says the draw is another than the one b4
                 if !shared(uniform) {
@@ -268,6 +351,24 @@ impl Interpolation {
         (self.draws, self.matched, self.moved, self.jumped, self.jumping) = (0, 0, 0, 0, 0);
         matches
     }
+}
+
+/// PSMD-port: PSMD_INTERP_<rule>=0 turns one of the rules above off, to compare (false then)
+fn off(rule: &str) -> bool {
+    std::env::var(format!("PSMD_INTERP_{rule}")).map_or(true, |v| v != "0")
+}
+
+/// PSMD-port: the clip position a unit gives a made up vertex (every input one half, w one) w/ other uniforms than its own,
+/// to ask what those uniforms do to what it draws, none when it isn't numbers
+fn placed_with(registers: &[u32], vertex: &ShaderUnit, uniforms: &Uniforms) -> Option<[f32; 4]> {
+    let slots = crate::raster::position_slots(registers)?;
+    let mut unit = vertex.clone();
+    *unit.float_uniforms = *uniforms;
+    let mut state = crate::shader::ShaderState::new();
+    state.input = [[0.5, 0.5, 0.5, 1.0]; crate::shader::INPUT_REGISTERS];
+    crate::shader::run(&unit, &mut state);
+    let clip = slots.map(|(register, component)| state.output[register][component]);
+    clip.iter().all(|part| part.is_finite()).then_some(clip)
 }
 
 /// what a draw draws, the same from frame to frame for a model drawn the same way, its programs,

@@ -95,7 +95,8 @@ pub(crate) struct Interpolation {
     /// the outputs that place them and those of the textures' coords (see ShaderUnit::uniforms_feeding),
     /// the ones it may read for the coords too second
     /// only those move in between, a texture's offset into a sprite sheet or a flag stay as the frame has them
-    placing: HashMap<(u64, u32, u16, u16), (u128, u128)>,
+    /// PSMD-port: third, every one the coords can come from (see ShaderUnit::uniforms_of_coordinates)
+    placing: HashMap<(u64, u32, u16, u16), (u128, u128, u128)>,
     /// this frame's counts, see Matches
     draws: u32,
     matched: u32,
@@ -147,10 +148,17 @@ impl Interpolation {
             return None;
         }
         let (outputs, coordinates) = crate::raster::placing_outputs(registers);
-        let (placing, shared) = *self
+        let (placing, shared, textured) = *self
             .placing
             .entry((vertex.fingerprint(), vertex.entry_point, outputs, coordinates))
-            .or_insert_with(|| vertex.uniforms_feeding(outputs, coordinates));
+            .or_insert_with(|| {
+                let (placing, shared) = vertex.uniforms_feeding(outputs, coordinates);
+                (placing, shared, vertex.uniforms_of_coordinates(coordinates))
+            });
+        // PSMD_INTERP_STEPS=0 goes back to the shared ones alone, to compare
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let all = *ALL.get_or_init(|| std::env::var("PSMD_INTERP_STEPS").map_or(true, |v| v != "0"));
+        let stepping = if all { shared | textured } else { shared };
         let drawn = self.before.get_mut(&key)?;
         let now = self.now.get_mut(&key)?;
         let found = nearest(drawn, place, &now.uniforms[place], placing | shared)?;
@@ -165,7 +173,11 @@ impl Interpolation {
         let placed = |uniform: usize| (placing | shared) & (1 << uniform) != 0;
         let shared = |uniform: usize| shared & (1 << uniform) != 0;
         // what moves, the components that changed of the vertex placing uniforms, except steps of those the coords may read
-        let moves = |uniform: usize, before: f32, now: f32| placed(uniform) && before != now && !(shared(uniform) && steps(before, now));
+        // PSMD-port: a step of any uniform the coords can come from stays too, not only of the shared ones: Super Mystery Dungeon's
+        // programs have the texture matrix among the placing ones, and a flame's sprite sheet offset (-0.75, -0.5, -0.25, 0)
+        // drawn halfway showed half of two of its pictures, a square around Charmander's tail every other refresh
+        let stepping = |uniform: usize| stepping & (1 << uniform) != 0;
+        let moves = |uniform: usize, before: f32, now: f32| placed(uniform) && before != now && !(stepping(uniform) && steps(before, now));
         let changes = |uniform: usize, before: &Vec4, now: &Vec4| (0..4).any(|i| moves(uniform, before[i], now[i]));
         if !before.iter().zip(now.iter()).enumerate().any(|(uniform, (before, now))| changes(uniform, before, now)) {
             return None;

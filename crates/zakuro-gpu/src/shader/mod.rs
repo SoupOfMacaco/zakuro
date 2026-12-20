@@ -650,6 +650,15 @@ impl ShaderUnit {
         let own = direct | (indexed & !(textured | textured_indexed));
         (own, indexed & textured_indexed & !textured & !own)
     }
+
+    /// PSMD-port: every float uniform the texture coords' outputs can come from, read as is or thru an addr register
+    /// the analysis follows temps w/o their order, so a program that works its coords out in a temp it placed the vertex w/
+    /// has its texture matrix among the placing uniforms too (see uniforms_feeding), these tell which may be one
+    pub(crate) fn uniforms_of_coordinates(&self, coordinates: u16) -> u128 {
+        let Some(program) = &self.decoded else { return 0 };
+        let (textured, textured_indexed) = program.uniforms_feeding(self.entry_point, coordinates);
+        textured | textured_indexed
+    }
 }
 
 /// runs the vertex shader over lots of vertices, a batch of them at a time, giving what running it on each would give

@@ -61,6 +61,11 @@ pub struct OverlayText {
 }
 
 /// runs the emulator like the command line says, on recompiled code linked into the program when there's some
+/// PSMD-port: the name a port gives its window, in ZAKURO_WINDOW_TITLE
+fn own_title() -> Option<String> {
+    std::env::var("ZAKURO_WINDOW_TITLE").ok().filter(|title| !title.is_empty())
+}
+
 pub fn run(linked: Option<Linked>) {
     run_with(linked, None)
 }
@@ -527,7 +532,15 @@ impl ApplicationHandler for App {
         }
 
         let size = self.window_size();
-        let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
+        // PSMD-port: a port names its own window w/ ZAKURO_WINDOW_TITLE, and shows the icon its program carries
+        let mut attributes = Window::default_attributes().with_title(own_title().unwrap_or_else(|| "Zakuro".to_owned())).with_inner_size(size);
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::IconExtWindows;
+            if let Ok(icon) = winit::window::Icon::from_resource(1, None) {
+                attributes = attributes.with_window_icon(Some(icon));
+            }
+        }
         if let Some((x, y)) = self.options.at {
             attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
         }
@@ -1423,9 +1436,10 @@ impl App {
                 );
             }
             if let Some(window) = &self.window {
-                let title = match &self.game {
-                    Some(game) => format!("Zakuro - {} - {}", game.name, game.system.status_line()),
-                    None => "Zakuro".to_owned(),
+                let title = match (own_title(), &self.game) {
+                    (Some(title), _) => title,
+                    (None, Some(game)) => format!("Zakuro - {} - {}", game.name, game.system.status_line()),
+                    (None, None) => "Zakuro".to_owned(),
                 };
                 window.set_title(&title);
             }

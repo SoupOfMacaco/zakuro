@@ -178,21 +178,26 @@ const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
 /// rotating and centering them, scaled by a whole number when integer asks and the window has room
 /// a screen that doesn't show has no place
 pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, orientation: ScreenOrientation, top_w: f32, integer: bool) -> (Option<Viewport>, Option<Viewport>) {
-    // PSMD-port: on a window wider than the top screen, the big top screen fills the window's height
-    // and the small bottom one sits over its upper right corner, instead of both shrinking to fit side by side
+    // PSMD-port: the big top screen is shown a whole number of times the console's res, so what's drawn at that
+    // res reaches the window texel for pixel w/ nothing blurred on the way, and the small bottom one takes the
+    // width left beside it. the top one gets the biggest size that still leaves the bottom one a seventh of the window
     if arrangement == ScreenLayout::LargeTop && orientation == ScreenOrientation::North && !integer {
-        let scale = (window_width as f32 / top_w).min(window_height as f32 / 240.0);
+        let (window_width, window_height) = (window_width as f32, window_height as f32);
+        let fits = (window_width / top_w).min(window_height / 240.0).floor().max(1.0);
+        let scale = (1..=fits as u32)
+            .rev()
+            .map(|times| times as f32)
+            .find(|times| window_width - top_w * times >= window_width / 7.0)
+            .unwrap_or(1.0);
         let (width, height) = (top_w * scale, 240.0 * scale);
-        let small = scale * 0.3;
+        // never drawn bigger than the top one's pixels
+        let small = ((window_width - width) / 320.0).min(scale);
         let (small_width, small_height) = (320.0 * small, 240.0 * small);
-        let spare = window_width as f32 - width;
-        // with room beside it the two sit side by side, otherwise the small one overlaps the corner
-        let beside = spare >= small_width;
-        let x = if beside { (spare - small_width) / 2.0 } else { 0.0 };
-        let y = (window_height as f32 - height) / 2.0;
+        let x = ((window_width - width - small_width) / 2.0).floor();
+        let y = ((window_height - height) / 2.0).floor();
         let top = Viewport { x, y, width, height };
-        let bottom_x = if beside { x + width } else { window_width as f32 - small_width };
-        let bottom = Viewport { x: bottom_x, y, width: small_width, height: small_height };
+        // its lower edge level w/ the top screen's
+        let bottom = Viewport { x: x + width, y: y + height - small_height, width: small_width, height: small_height };
         return (Some(top), Some(bottom));
     }
     let (layout_width, layout_height) = arrangement.size_f(top_w);

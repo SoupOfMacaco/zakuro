@@ -547,6 +547,20 @@ impl Program {
     }
 }
 
+/// PSMD-port: the float uniforms each component of the outputs (0x00 to 0x0F) and temps (0x10 to 0x1F) comes from,
+/// read as they are and thru an addr register (see Program::uniforms_feeding_in_order)
+#[derive(Clone, PartialEq, Default)]
+struct Sets([[(u128, u128); 4]; 32]);
+
+impl Sets {
+    fn join(&mut self, other: &Sets) {
+        for (own, other) in self.0.iter_mut().flatten().zip(other.0.iter().flatten()) {
+            own.0 |= other.0;
+            own.1 |= other.1;
+        }
+    }
+}
+
 /// an if's body when it's taken, its else when it isn't, and where both come back to, like the interpreter's blocks have them
 fn if_ranges(pc: u32, destination: u32, count: u32) -> ((u32, u32), (u32, u32), u32) {
     let then_end = (pc + 1) + (destination - (pc + 1).min(destination));
@@ -559,6 +573,144 @@ impl Program {
     /// the ones read as they are and the ones read thru an addr register, which can be any from the one named on
     /// the addr registers and the conditions are left out, they pick what runs instead of feeding what it works out
     pub(crate) fn uniforms_feeding(&self, entry: u32, outputs: u16) -> (u128, u128) {
+        // PSMD-port: followed in the order the program runs first, component by component, so a temp that held a part of the
+        // vertex's place and holds a texture's coords later doesn't make the texture matrix one of the placing uniforms
+        // (Super Mystery Dungeon's programs do that, and frame interpolation moved their sprite sheet offsets halfway)
+        if let Some(found) = self.uniforms_feeding_in_order(entry, outputs) {
+            return found;
+        }
+        self.uniforms_feeding_in_any_order(entry, outputs)
+    }
+
+    /// PSMD-port: what each component of the outputs and temps comes from, the program run w/ sets of uniforms for values,
+    /// both ways of every branch joined; none when the program branches too much to follow that way
+    fn uniforms_feeding_in_order(&self, entry: u32, outputs: u16) -> Option<(u128, u128)> {
+        let mut ended = Sets::default();
+        let mut budget = 200_000u32;
+        let last = self.follow(entry, self.ops.len() as u32, Sets::default(), &mut ended, &mut budget, 0)?;
+        if let Some(last) = last {
+            ended.join(&last);
+        }
+        let all = (1 << FLOAT_UNIFORMS) - 1;
+        let (mut uniforms, mut indexed) = (0u128, 0u128);
+        for register in (0..16).filter(|register| outputs & (1 << register) != 0) {
+            for component in ended.0[register] {
+                uniforms |= component.0;
+                indexed |= component.1;
+            }
+        }
+        Some((uniforms & all, indexed & all))
+    }
+
+    /// runs start..end over the sets, giving them at its end, none inside when every way thru it ended the program
+    /// (those sets are joined into ended), none outside when out of budget or too deep
+    fn follow(&self, start: u32, end: u32, mut sets: Sets, ended: &mut Sets, budget: &mut u32, depth: u32) -> Option<Option<Sets>> {
+        if depth > 48 {
+            return None;
+        }
+        let joined = |a: Option<Sets>, b: Option<Sets>| match (a, b) {
+            (Some(mut a), Some(b)) => {
+                a.join(&b);
+                Some(a)
+            }
+            (a, b) => a.or(b),
+        };
+        let mut pc = start;
+        while pc < end && (pc as usize) < self.ops.len() {
+            *budget = budget.checked_sub(1)?;
+            let op = &self.ops[pc as usize];
+            let (destination, count) = op.instruction.flow_target();
+            match op.opcode {
+                OpCode::End => {
+                    ended.join(&sets);
+                    return Some(None);
+                }
+                OpCode::Call => match self.follow(destination, destination + count, sets, ended, budget, depth + 1)? {
+                    Some(after) => sets = after,
+                    None => return Some(None),
+                },
+                OpCode::CallC | OpCode::CallU => {
+                    let called = self.follow(destination, destination + count, sets.clone(), ended, budget, depth + 1)?;
+                    sets = joined(called, Some(sets)).expect("the way w/o the call goes on");
+                }
+                OpCode::JmpC | OpCode::JmpU => {
+                    let jumped = self.follow(destination, end, sets.clone(), ended, budget, depth + 1)?;
+                    let stayed = self.follow(pc + 1, end, sets, ended, budget, depth + 1)?;
+                    return Some(joined(jumped, stayed));
+                }
+                OpCode::IfC | OpCode::IfU => {
+                    let (then, otherwise, next) = if_ranges(pc, destination, count);
+                    let taken = self.follow(then.0, then.1, sets.clone(), ended, budget, depth + 1)?;
+                    let other = self.follow(otherwise.0, otherwise.1, sets, ended, budget, depth + 1)?;
+                    match joined(taken, other) {
+                        Some(after) => sets = after,
+                        None => return Some(None),
+                    }
+                    if next <= pc {
+                        return Some(Some(sets));
+                    }
+                    pc = next;
+                    continue;
+                }
+                OpCode::Loop => {
+                    // till another turn adds nothing
+                    for _ in 0..8 {
+                        let before = sets.clone();
+                        if let Some(turned) = self.follow(pc + 1, destination + 1, sets.clone(), ended, budget, depth + 1)? {
+                            sets.join(&turned);
+                        }
+                        if sets == before {
+                            break;
+                        }
+                    }
+                    if destination < pc {
+                        return Some(Some(sets));
+                    }
+                    pc = destination + 1;
+                    continue;
+                }
+                opcode if opcode.writes() && op.destination < 0x20 => {
+                    let sources = match opcode {
+                        OpCode::Mad | OpCode::MadI => 3,
+                        OpCode::Mov | OpCode::Rcp | OpCode::Rsq | OpCode::Ex2 | OpCode::Lg2 | OpCode::Flr | OpCode::LitP => 1,
+                        _ => 2,
+                    };
+                    // these work each component out of the same one of their sources, the rest may read any of them
+                    let each = matches!(
+                        opcode,
+                        OpCode::Add | OpCode::Mul | OpCode::Mov | OpCode::Max | OpCode::Min | OpCode::Flr | OpCode::Mad | OpCode::MadI
+                    );
+                    let mut read = [(0u128, 0u128); 4];
+                    for source in &op.sources[..sources] {
+                        let from: [(u128, u128); 4] = match source.register {
+                            0x10..=0x1F => source.swizzle.map(|component| sets.0[source.register as usize][component as usize & 3]),
+                            0x20..=0x7F if source.index != 0 => [(0, !0 << (source.register - 0x20)); 4],
+                            0x20..=0x7F => [(1 << (source.register - 0x20), 0); 4],
+                            _ => [(0, 0); 4],
+                        };
+                        for (read, from) in read.iter_mut().zip(from) {
+                            read.0 |= from.0;
+                            read.1 |= from.1;
+                        }
+                    }
+                    if !each {
+                        let any = read.iter().fold((0, 0), |any, read| (any.0 | read.0, any.1 | read.1));
+                        read = [any; 4];
+                    }
+                    // the mask's most significant bit is x
+                    for component in (0..4).filter(|component| op.mask & (8 >> component) != 0) {
+                        sets.0[op.destination as usize][component] = read[component];
+                    }
+                }
+                _ => {}
+            }
+            pc += 1;
+        }
+        Some(Some(sets))
+    }
+
+    /// the same w/o the order things run in: anything written to a register that feeds the outputs anywhere feeds them
+    fn uniforms_feeding_in_any_order(&self, entry: u32, outputs: u16) -> (u128, u128) {
         let reached = self.reached(entry);
         // outputs 0x00 to 0x0F and temps 0x10 to 0x1F, like both destinations and sources number them
         let mut wanted = outputs as u32;
@@ -651,14 +803,6 @@ impl ShaderUnit {
         (own, indexed & textured_indexed & !textured & !own)
     }
 
-    /// PSMD-port: every float uniform the texture coords' outputs can come from, read as is or thru an addr register
-    /// the analysis follows temps w/o their order, so a program that works its coords out in a temp it placed the vertex w/
-    /// has its texture matrix among the placing uniforms too (see uniforms_feeding), these tell which may be one
-    pub(crate) fn uniforms_of_coordinates(&self, coordinates: u16) -> u128 {
-        let Some(program) = &self.decoded else { return 0 };
-        let (textured, textured_indexed) = program.uniforms_feeding(self.entry_point, coordinates);
-        textured | textured_indexed
-    }
 }
 
 /// runs the vertex shader over lots of vertices, a batch of them at a time, giving what running it on each would give

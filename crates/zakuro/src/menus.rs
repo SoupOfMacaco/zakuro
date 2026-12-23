@@ -406,7 +406,8 @@ impl Menus {
                     .interactable(false)
                     .show(&ctx, |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.label(text);
+                            // PSMD-port: on one line and large enough to read fullscreen, it wrapped a word a line
+                            ui.add(egui::Label::new(RichText::new(text).size(18.0)).wrap_mode(egui::TextWrapMode::Extend));
                         });
                     });
                 ctx.request_repaint();
@@ -459,12 +460,12 @@ impl Menus {
                     ui.label(RichText::new(saved.unwrap_or("empty")).weak());
                 });
                 ui.horizontal(|ui| {
-                    if ui.add_sized([98.0, 28.0], egui::Button::new("Save state")).on_hover_text("F5 saves to this slot while playing.").clicked() {
+                    if ui.add_sized([98.0, 28.0], egui::Button::new("Save state")).on_hover_text("F5 saves to this slot while playing. F6 and F7 change the slot.").clicked() {
                         actions.push(Action::SaveState);
                     }
                     if ui
                         .add_enabled(saved.is_some(), egui::Button::new("Load state").min_size(Vec2::new(98.0, 28.0)))
-                        .on_hover_text("F8 loads this slot while playing.")
+                        .on_hover_text("F8 loads this slot while playing. F4 undoes the last load.")
                         .clicked()
                     {
                         actions.push(Action::LoadState);

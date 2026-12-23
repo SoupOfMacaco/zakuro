@@ -876,6 +876,10 @@ impl App {
                 KeyCode::F11 => self.toggle_fullscreen(),
                 KeyCode::F5 if self.game.is_some() => self.save_state(),
                 KeyCode::F8 if self.game.is_some() => self.load_state(),
+                // PSMD-port: the slot before and the one after, and back to where the game was b4 the last load
+                KeyCode::F6 if self.game.is_some() => self.step_slot(false),
+                KeyCode::F7 if self.game.is_some() => self.step_slot(true),
+                KeyCode::F4 if self.game.is_some() => self.undo_load(),
                 _ => {}
             }
         }
@@ -1645,21 +1649,67 @@ impl App {
         self.next_frame = Instant::now();
     }
 
+    /// PSMD-port: chooses the slot b4 or after the one chosen, round from 9 to 1, and says whether it has a state
+    fn step_slot(&mut self, forward: bool) {
+        let slot = match (forward, self.menus.slot) {
+            (true, 9..) => 1,
+            (true, slot) => slot + 1,
+            (false, ..=1) => 9,
+            (false, slot) => slot - 1,
+        };
+        self.menus.slot = slot;
+        let saved = self.state_path(slot).is_some_and(|path| path.exists());
+        self.menus.toast = Some((format!("Slot {slot}{}", if saved { "" } else { " (empty)" }), Instant::now()));
+    }
+
+    /// PSMD-port: the file the state from b4 the last load is kept in, to undo it
+    fn undo_path(&self) -> Option<PathBuf> {
+        Some(self.state_path(0)?.with_file_name("undo.state"))
+    }
+
+    /// PSMD-port: back to where the game was b4 the last state was loaded (a load by mistake loses nothing)
+    fn undo_load(&mut self) {
+        let Some(path) = self.undo_path() else { return };
+        if !path.exists() {
+            self.menus.toast = Some(("No load to undo".to_owned(), Instant::now()));
+            return;
+        }
+        self.load_state_from(&path, "Undid the last load".to_owned(), "There is no load to undo.".to_owned(), false);
+    }
+
     /// loads the running game's state from the slot chosen
     fn load_state(&mut self) {
         let slot = self.menus.slot;
         let Some(path) = self.state_path(slot) else { return };
+        self.load_state_from(&path, format!("Loaded slot {slot}"), format!("Slot {slot} has no state saved."), true);
+    }
+
+    /// loads the running game's state from a file, keeping the state it had to undo the load when asked
+    fn load_state_from(&mut self, path: &std::path::Path, done: String, missing: String, keep: bool) {
+        let undo = self.undo_path();
         let Some(game) = &mut self.game else { return };
-        let loaded = std::fs::read(&path)
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => format!("Slot {slot} has no state saved."),
-                _ => format!("The state could not be read, {error}"),
-            })
-            .and_then(|bytes| game.system.load_state(&bytes).map_err(|error| format!("The state could not be loaded, {error}.")));
+        let read = std::fs::read(path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => missing,
+            _ => format!("The state could not be read, {error}"),
+        });
+        // PSMD-port: the state as it is, kept b4 the one read replaces it (only when there is one to load)
+        if let (true, Ok(_), Some(undo)) = (keep, &read, &undo) {
+            let kept = game.system.save_state().and_then(|bytes| {
+                let partial = undo.with_extension("state.new");
+                std::fs::create_dir_all(undo.parent().expect("a state's file is in a folder"))
+                    .and_then(|()| std::fs::write(&partial, &bytes))
+                    .and_then(|()| std::fs::rename(&partial, undo))
+                    .map_err(|error| error.to_string())
+            });
+            if let Err(error) = kept {
+                log::warn!("could not keep the state to undo the load, {error}");
+            }
+        }
+        let loaded = read.and_then(|bytes| game.system.load_state(&bytes).map_err(|error| format!("The state could not be loaded, {error}.")));
         match loaded {
             Ok(()) => {
                 log::info!("loaded the state from {}", path.display());
-                self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
+                self.menus.toast = Some((done, Instant::now()));
                 self.menus.menu_open = false;
                 // the overlay's line was about the memory b4, the next frame gives the one about the state
                 self.overlay_corner = None;

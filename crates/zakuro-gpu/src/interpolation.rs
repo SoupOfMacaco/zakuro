@@ -28,6 +28,9 @@ const JUMP_PART: f32 = 0.25;
 /// PSMD-port: how far a matrix of a palette may be from another slot's of the frame b4 to be that one handed over (see draw)
 const REHOMED: f32 = 0.05;
 
+/// PSMD-port: how many draws of a frame have a row for it to be one they share, a camera's, not a model's own
+const COMMON: u32 = 8;
+
 /// does a component a texture's coords may read step from one round value to another (64ths),
 /// like a sprite's offset into its sheet does, instead of moving like a matrix does
 fn steps(before: f32, now: f32) -> bool {
@@ -102,6 +105,16 @@ pub(crate) struct Interpolation {
     /// PSMD-port: the rows that moved this frame, as the frame has them, w/ where they are in between: a draw the frame b4
     /// didn't have moves w/ the ones it shares a row w/ (see along)
     rows: HashMap<[u32; 4], Vec4>,
+    /// PSMD-port: the draws of the frame b4 by what they drew whatever their arrays (see like), where each is in before
+    alike: HashMap<u64, Vec<(u64, usize)>>,
+    /// PSMD-port: this frame's, to go there once it's done
+    lately: Vec<(u64, u64, usize)>,
+    /// PSMD-port: what the frame b4 the one b4 drew
+    earlier: std::collections::HashSet<u64>,
+    /// PSMD-port: how many draws of this frame have each row that places their vertices, and the rows of the frame b4
+    /// that many of its draws had, a camera's (see draw, a jump is no speed to go on at)
+    shares: HashMap<[u32; 4], u32>,
+    common: std::collections::HashSet<[u32; 4]>,
     /// this frame's counts, see Matches
     draws: u32,
     matched: u32,
@@ -141,6 +154,9 @@ impl Interpolation {
         self.draws += 1;
         let key = key(registers, vertex, geometry);
         let drawn = self.now.entry(key).or_default();
+        if between && geometry.is_none() {
+            self.lately.push((like(registers, vertex), key, drawn.uniforms.len()));
+        }
         drawn.uniforms.push(*vertex.float_uniforms);
         drawn.moves.push([[0.0; 4]; FLOAT_UNIFORMS]);
         drawn.restless.push(0);
@@ -157,16 +173,58 @@ impl Interpolation {
             .placing
             .entry((vertex.fingerprint(), vertex.entry_point, outputs, coordinates))
             .or_insert_with(|| vertex.uniforms_feeding(outputs, coordinates));
-        let unmatched = match (self.before.get(&key), self.now.get(&key)) {
-            (Some(drawn), Some(now)) => nearest(drawn, place, &now.uniforms[place], placing | shared).is_none(),
-            _ => true,
-        };
-        if unmatched {
-            return self.along(vertex, placing);
+        {
+            let mut uniforms = placing | shared;
+            while uniforms != 0 {
+                let uniform = uniforms.trailing_zeros() as usize;
+                uniforms &= uniforms - 1;
+                *self.shares.entry(vertex.float_uniforms[uniform].map(f32::to_bits)).or_insert(0) += 1;
+            }
         }
-        let drawn = self.before.get_mut(&key)?;
+        // PSMD-port: a draw the frame b4 doesn't have under its own arrays may be one it has under others: Super Mystery
+        // Dungeon draws the ring under a Pokémon and the tiles w/ something on them from one of two vertex buffers in turn,
+        // a match every other frame only. W/o one the ring was drawn as the frame has it, and since new draws move w/ the
+        // camera's rows (see along) half a step ahead of its Pokémon in every picture in between, a shake at each step
+        // so it matches the nearest of those drawn alike (see like) the frame b4 has left, and moves like any other
+        let own = match (self.before.get(&key), self.now.get(&key)) {
+            (Some(drawn), Some(now)) => nearest(drawn, place, &now.uniforms[place], placing | shared),
+            _ => None,
+        };
+        let (key_before, found) = match own {
+            Some(found) => (key, found),
+            None => {
+                let like = like(registers, vertex);
+                let now = &self.now[&key].uniforms[place];
+                let apart = |before: &Uniforms| {
+                    let mut total = 0.0f32;
+                    let mut uniforms = placing | shared;
+                    while uniforms != 0 {
+                        let uniform = uniforms.trailing_zeros() as usize;
+                        uniforms &= uniforms - 1;
+                        total += before[uniform].iter().zip(&now[uniform]).map(|(before, now)| (before - now).abs()).sum::<f32>();
+                    }
+                    if total.is_nan() { f32::INFINITY } else { total }
+                };
+                let alike = match off("ALIKE") {
+                    true => self.alike.get(&like),
+                    false => None,
+                };
+                // not one the frame b4 that one drew too: it's drawn from the same arrays every frame, and a draw later
+                // in this frame is the one it matches. Taken here it left that one w/o, a tile of floor drawn out of place
+                let other = alike.into_iter().flatten().filter(|(theirs, _)| !self.earlier.contains(theirs)).filter_map(|&(theirs, place)| {
+                    let drawn = self.before.get(&theirs)?;
+                    (!drawn.taken[place]).then(|| (theirs, place, apart(&drawn.uniforms[place])))
+                });
+                match other.min_by(|a, b| a.2.total_cmp(&b.2)) {
+                    Some((theirs, place, _)) => (theirs, place),
+                    None => return self.along(vertex, placing),
+                }
+            }
+        };
+        let drawn = self.before.get_mut(&key_before)?;
+        // one of several drawn the same way, or matched under other arrays: which of them it was the frame b4 is a guess
+        let one_of_many = key_before != key || drawn.uniforms.len() > 1;
         let now = self.now.get_mut(&key)?;
-        let found = nearest(drawn, place, &now.uniforms[place], placing | shared)?;
         drawn.taken[found] = true;
         let (before, moved_before, restless) = (&drawn.uniforms[found], &drawn.moves[found], drawn.restless[found]);
         let (now, moved_now, still_restless) = (&now.uniforms[place], &mut now.moves[place], &mut now.restless[place]);
@@ -189,6 +247,8 @@ impl Interpolation {
         // a component jumps when its move differs from its move the frame b4 by more than JUMP says,
         // NaN and infinity compare false and jump
         let jumps = |before: f32, now: f32, moved_before: f32| {
+            // PSMD-port: one that jumped the frame b4 (see below) has no speed to go on at, it jumps by its own move
+            let moved_before = if moved_before.is_nan() { 0.0 } else { moved_before };
             let change = (now - before - moved_before).abs();
             // PSMD-port: a move may grow w/ how fast the component was moving already, not w/ how far from zero it is:
             // a chunk of floor or a bush 20 units from the camera handed the place of the next one, a tile further, moved
@@ -202,6 +262,24 @@ impl Interpolation {
             }
             !(change <= JUMP || change <= JUMP_PART * before.abs().max(now.abs()))
         };
+        // PSMD-port: a jump is no speed to go on at: running, a tile a frame, Super Mystery Dungeon hands each thing on the
+        // floor that comes into view a draw that had another, a tile off or the whole room, and again every frame after:
+        // the same way and as far, so it went on "as before" and was drawn halfway, w/ a square hole in the floor where
+        // it belongs. The move of a component that jumped is kept as no number, and it jumps by its own move until that's
+        // small again. Not a row many draws had the frame b4, a camera that set off fast goes on at its speed, nor a draw
+        // that's the only one of its kind, a model there's no other to take for goes on however fast
+        if off("AGAIN") && one_of_many {
+            for uniform in 0..FLOAT_UNIFORMS {
+                if !placed(uniform) || self.common.contains(&before[uniform].map(f32::to_bits)) {
+                    continue;
+                }
+                for i in 0..4 {
+                    if moves(uniform, before[uniform][i], now[uniform][i]) && jumps(before[uniform][i], now[uniform][i], moved_before[uniform][i]) {
+                        moved_now[uniform][i] = f32::NAN;
+                    }
+                }
+            }
+        }
         let mut lerped = false;
         // a shared one that moved w/o jumping, so the block the coords may read moves along (bones, a camera)
         let block_moves = before.iter().zip(now.iter()).zip(moved_before.iter()).enumerate().any(|(uniform, ((before, now), moved_before))| {
@@ -386,6 +464,14 @@ impl Interpolation {
     /// the frame's done, its draws are the ones the next frame's match, plus how they matched the frame b4's
     pub(crate) fn frame_done(&mut self) -> Matches {
         self.rows.clear();
+        self.common.clear();
+        self.common.extend(self.shares.drain().filter(|&(_, draws)| draws >= COMMON).map(|(row, _)| row));
+        for alike in self.alike.values_mut() {
+            alike.clear();
+        }
+        for (like, key, place) in self.lately.drain(..) {
+            self.alike.entry(like).or_default().push((key, place));
+        }
         let matches = Matches { draws: self.draws, matched: self.matched, moved: self.moved, jumped: self.jumped, jumping: self.jumping };
         let mut older = std::mem::replace(&mut self.before, std::mem::take(&mut self.now));
         for drawn in self.before.values_mut() {
@@ -393,8 +479,12 @@ impl Interpolation {
             drawn.taken.resize(drawn.uniforms.len(), false);
         }
         // emptied, w/ the lists of the draws that frame had, the next one mostly draws them too
-        older.retain(|_, drawn| {
+        self.earlier.clear();
+        older.retain(|key, drawn| {
             let kept = !drawn.uniforms.is_empty();
+            if kept {
+                self.earlier.insert(*key);
+            }
             drawn.uniforms.clear();
             drawn.moves.clear();
             drawn.restless.clear();
@@ -422,6 +512,17 @@ fn placed_with(registers: &[u32], vertex: &ShaderUnit, uniforms: &Uniforms) -> O
     crate::shader::run(&unit, &mut state);
     let clip = slots.map(|(register, component)| state.output[register][component]);
     clip.iter().all(|part| part.is_finite()).then_some(clip)
+}
+
+/// PSMD-port: what a draw draws whatever arrays its vertices come from: its program, how many they are, the buffers it
+/// draws into and its first texture, the same for a ring or a sprite drawn from another vertex buffer every frame
+fn like(registers: &[u32], vertex: &ShaderUnit) -> u64 {
+    let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
+    let mut hash = mix(mix(0x9E37_79B9_7F4A_7C15, vertex.fingerprint()), vertex.entry_point as u64);
+    for register in [REG_VERTEX_COUNT, REG_PRIMITIVE_CONFIG, REG_COLOR_BUFFER_ADDRESS, REG_DEPTH_BUFFER_ADDRESS, REG_TEXTURE0_ADDRESS] {
+        hash = mix(hash, registers[register] as u64);
+    }
+    hash
 }
 
 /// what a draw draws, the same from frame to frame for a model drawn the same way, its programs,

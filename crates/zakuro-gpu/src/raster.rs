@@ -1739,9 +1739,9 @@ fn picture_for(
     rows: &mut Vec<u8>,
 ) -> Option<Arc<crate::pack::Material>> {
     // packs know textures by their largest size alone
-    let (_, format, width, height, _) = key;
+    let (address, format, width, height, _) = key;
     let (data, texels) = (&data[..texture_bytes(format, width, height, 1)], &texels[..(width * height) as usize]);
-    if crate::pack::recording() {
+    if crate::pack::recording() && !crate::pack::redrawn(address as u64, width, height) {
         crate::pack::record(data, texels, format, width, height);
     }
     pack?.find(data, format, width, height, rows)

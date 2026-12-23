@@ -680,6 +680,34 @@ pub(crate) fn record(data: &[u8], texels: &[[u8; 4]], format: TextureFormat, wid
     }
 }
 
+/// PSMD-port: is the texture at an address one the game keeps drawing anew, not a picture to save: Super Mystery Dungeon
+/// redraws its 128x128 map at every step, and the marks on it as they blink, and each was hashed twice, made a PNG and written to disk
+/// as a new picture, 864 files in an evening and a hitch whenever they came. One whose bytes changed REDRAWN times w/in
+/// a minute is left out for the next five, and for as long as it goes on changing
+pub(crate) fn redrawn(address: u64, width: u32, height: u32) -> bool {
+    use std::time::{Duration, Instant};
+    const REDRAWN: u32 = 4;
+    // ZAKURO_DUMP_REDRAWN=1 saves them all the same, to compare
+    static ALL: OnceLock<bool> = OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var_os("ZAKURO_DUMP_REDRAWN").is_some()) {
+        return false;
+    }
+    /// when the count began, how many since, and until when it's left out
+    type Seen = Mutex<std::collections::HashMap<(u64, u32, u32), (Instant, u32, Option<Instant>)>>;
+    static SEEN: OnceLock<Seen> = OnceLock::new();
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    let (since, count, until) = seen.entry((address, width, height)).or_insert((now, 0, None));
+    if now.duration_since(*since) > Duration::from_secs(60) {
+        (*since, *count) = (now, 0);
+    }
+    *count += 1;
+    if *count >= REDRAWN {
+        *until = Some(now + Duration::from_secs(300));
+    }
+    until.is_some_and(|until| now < until)
+}
+
 /// PSMD-port: saves a texture taken straight from a game's files the way a run saves one it draws w/
 /// (ZAKURO_DUMP_TEXTURES), so a pack can be made for pictures b4 the game ever shows them
 pub fn dump_raw(data: &[u8], format: u32, width: u32, height: u32) {

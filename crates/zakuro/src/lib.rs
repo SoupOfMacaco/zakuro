@@ -131,6 +131,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         last_title_update: Instant::now(),
         next_frame: Instant::now(),
         skipped: 0,
+        held: Duration::ZERO,
         shown: 0,
         spent: Spent::default(),
         paused: false,
@@ -440,6 +441,8 @@ struct App {
     next_frame: Instant,
     /// frames in a row not shown while catching up
     skipped: u32,
+    /// PSMD-port: how long presents have been taking lately, smoothed (see step)
+    held: Duration,
     /// frames shown since the title was last updated
     shown: u32,
     /// how long emulating and showing frames took since the title was last updated, for the frame rate's log
@@ -1413,7 +1416,11 @@ impl App {
         // a presenter that doesn't wait (mailbox mode) shows them all, a game that couldn't keep up showed a fifth of its frames
         // fast forward shows them at the console's frame rate, waiting on the display for no more
         let behind = Instant::now() > self.next_frame;
-        let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+        // PSMD-port: a presenter that isn't meant to wait may be made to: on battery NVIDIA's driver hands a laptop's game
+        // 30 images a second whatever the present mode, each present held some 30 ms, and w/ every frame shown the game
+        // ran at half its speed, its sound running dry eight times a second. One that has been holding presents for most
+        // of a frame's time counts as waiting, so frames go unshown and the game keeps its pace
+        let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display) || self.held > FRAME_TIME / 2;
         let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
         if unshown {
             self.skipped += 1;
@@ -1423,6 +1430,7 @@ impl App {
             self.present(event_loop);
             // the next one a frame later, or right away after falling behind, at the console's rate on average
             self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
+            self.held = (self.held * 7 + start.elapsed()) / 8;
             self.spent.showing.add(start.elapsed());
             self.shown += 1;
         }

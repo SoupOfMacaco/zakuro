@@ -247,7 +247,7 @@ impl Menus {
         let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         for (n, picture) in pictures.iter().enumerate() {
             // where it is along the square's four sides, clockwise from the top left corner
-            let along = (time * 0.16 + n as f32 / pictures.len() as f32).fract() * 4.0;
+            let along = (time * 0.07 + n as f32 / pictures.len() as f32).fract() * 4.0;
             let (edge, part) = (along as u32 % 4, along.fract());
             let half = side / 2.0;
             let at = match edge {
@@ -258,9 +258,9 @@ impl Menus {
             };
             let frames = &picture.walking[edge as usize];
             match (frames.is_empty(), &picture.still) {
-                // its walk the way this side goes, twelve pictures a second, drawn larger as the model has room round it
+                // its walk the way this side goes, fifteen pictures a second, drawn larger as the model has room round it
                 (false, _) => {
-                    let frame = &frames[(time * 12.0) as usize % frames.len()];
+                    let frame = &frames[(time * 15.0) as usize % frames.len()];
                     painter.image(frame.id(), egui::Rect::from_center_size(centre + at, Vec2::splat(size * 1.7)), whole, tint);
                 }
                 (true, Some(still)) => {

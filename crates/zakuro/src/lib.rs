@@ -514,6 +514,9 @@ const FRAME_TIME: Duration =
     Duration::from_nanos(zakuro_core::CYCLES_PER_FRAME * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ);
 /// how far behind the schedule may fall b4 it starts over instead of running fast to catch up, after a pause say
 const CATCH_UP_LIMIT: Duration = Duration::from_millis(200);
+/// PSMD-port: the frames a game's start is covered by the port's own picture (Super Mystery Dungeon shows its loading
+/// icons on black for 256), ZAKURO_SPLASH_FRAMES in main sets another
+const SPLASH_FRAMES: u64 = 262;
 /// frames that may go unshown in a row while catching up
 const MAX_SKIPPED: u32 = 4;
 
@@ -1772,10 +1775,16 @@ impl App {
         let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
             game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
         });
+        // PSMD-port: how far the game is from its start, for the picture over its loading icons (see Menus::splash)
+        let booting = self.game.as_ref().map(|game| game.system.frames).filter(|&frames| frames < SPLASH_FRAMES);
+        let splash_folder = self.data_dir.as_ref().map(|data| data.join("carga"));
         let corner = self.overlay_corner.clone().filter(|_| game.is_some());
         let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
         let mut actions = Vec::new();
         let overlay = gui.frame(window, |ui| {
+            if let Some(frames) = booting {
+                menus.splash(ui.ctx(), splash_folder.as_deref(), frames, SPLASH_FRAMES);
+            }
             match &game {
                 Some((name, fps, recompiled)) => {
                     actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref()));

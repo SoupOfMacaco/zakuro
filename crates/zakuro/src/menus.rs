@@ -99,6 +99,8 @@ pub struct Menus {
     pub compiler_offer: Option<Vec<Wanted>>,
     icons: HashMap<PathBuf, egui::TextureHandle>,
     background: Background,
+    /// PSMD-port: the pictures that walk round a square while a game boots (see splash), none b4 they're looked for
+    splash: Option<Vec<egui::TextureHandle>>,
 }
 
 /// the room the player is in, as the multiplayer window shows it
@@ -199,6 +201,66 @@ fn cover(area: Vec2, picture: [usize; 2]) -> egui::Rect {
 }
 
 impl Menus {
+    /// PSMD-port: a port's own picture over a game's first frames, instead of its loading icons on black: the pictures
+    /// in the data folder's `carga` (1.png, 2.png...) walking round a square, each w/ a hop, and ZAKURO_SPLASH_TEXT
+    /// under them. The screen is black under it until `until` frames, the last `FADE` of them it fades away
+    /// nothing is drawn w/o pictures nor text
+    pub fn splash(&mut self, ctx: &egui::Context, folder: Option<&Path>, frame: u64, until: u64) {
+        const FADE: u64 = 22;
+        if frame >= until {
+            self.splash = None;
+            return;
+        }
+        let pictures = self.splash.get_or_insert_with(|| {
+            let Some(folder) = folder else { return Vec::new() };
+            (1..=8)
+                .map_while(|n| decode(&folder.join(format!("{n}.png"))).ok())
+                .enumerate()
+                .map(|(n, image)| ctx.load_texture(format!("splash {n}"), image, egui::TextureOptions::LINEAR))
+                .collect()
+        });
+        let text = std::env::var("ZAKURO_SPLASH_TEXT").unwrap_or_default();
+        if pictures.is_empty() && text.is_empty() {
+            return;
+        }
+        let shown = ((until - frame) as f32 / FADE as f32).clamp(0.0, 1.0);
+        let screen = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("splash")));
+        painter.rect_filled(screen, 0.0, egui::Color32::BLACK.gamma_multiply(shown));
+        let unit = screen.width().min(screen.height());
+        let (side, size) = (unit * 0.30, unit * 0.16);
+        let centre = screen.center() - Vec2::new(0.0, unit * 0.08);
+        let time = ctx.input(|input| input.time) as f32;
+        let tint = egui::Color32::WHITE.gamma_multiply(shown);
+        let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        for (n, picture) in pictures.iter().enumerate() {
+            // where it is along the square's four sides, clockwise from the top left corner
+            let along = (time * 0.16 + n as f32 / pictures.len() as f32).fract() * 4.0;
+            let (edge, part) = (along as u32 % 4, along.fract());
+            let half = side / 2.0;
+            let at = match edge {
+                0 => Vec2::new(-half + side * part, -half),
+                1 => Vec2::new(half, -half + side * part),
+                2 => Vec2::new(half - side * part, half),
+                _ => Vec2::new(-half, half - side * part),
+            };
+            // a step every third of a second, up and down
+            let hop = (time * 9.4 + n as f32 * 1.7).sin().abs() * size * 0.10;
+            let place = egui::Rect::from_center_size(centre + at - Vec2::new(0.0, hop), Vec2::splat(size));
+            painter.image(picture.id(), place, whole, tint);
+        }
+        if !text.is_empty() {
+            let below = centre + Vec2::new(0.0, side / 2.0 + size);
+            let font = egui::FontId::proportional((unit * 0.03).max(14.0));
+            // a line at a time, each in the middle
+            for (n, line) in text.replace("\\n", "\n").lines().enumerate() {
+                let at = below + Vec2::new(0.0, n as f32 * font.size * 1.45);
+                painter.text(at, egui::Align2::CENTER_TOP, line, font.clone(), egui::Color32::from_gray(235).gamma_multiply(shown));
+            }
+        }
+        ctx.request_repaint();
+    }
+
     /// is something open that stops the game while it is
     pub fn over_game(&self) -> bool {
         self.menu_open || self.settings_open || self.game_settings.is_some()

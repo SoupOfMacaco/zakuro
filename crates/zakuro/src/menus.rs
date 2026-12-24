@@ -136,8 +136,8 @@ pub struct OfferView {
 /// the picture behind the library, decoded away from the UI
 /// PSMD-port: one of the pictures that walk round a square while a game boots (see Menus::splash)
 struct Walker {
-    /// its walk to the right, down, to the left and up
-    walking: [Vec<egui::TextureHandle>; 4],
+    /// its walk on one texture, a row for right, down, left and up, w/ how many frames each row has and the longest has
+    walking: Option<(egui::TextureHandle, [usize; 4], usize)>,
     /// one picture for every way, when it has no walk
     still: Option<egui::TextureHandle>,
 }
@@ -221,13 +221,28 @@ impl Menus {
         }
         let pictures = self.splash.get_or_insert_with(|| {
             let Some(folder) = folder else { return Vec::new() };
-            let load = |name: String| decode(&folder.join(&name)).ok().map(|image| ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
             (1..=8)
                 .map_while(|n| {
                     // walking each way, n_r_0.png, n_r_1.png... for right, down, left and up, or one picture for all
-                    let walking = ["r", "d", "l", "u"].map(|way| (0..64).map_while(|frame| load(format!("{n}_{way}_{frame}.png"))).collect::<Vec<_>>());
-                    let still = load(format!("{n}.png"));
-                    (walking.iter().any(|frames| !frames.is_empty()) || still.is_some()).then_some(Walker { walking, still })
+                    // the frames of all four ways go on one texture, a row a way: a texture each ran the overlay out of
+                    // descriptors (256 of them for four walkers) and the frontend closed at the first frame
+                    let ways = ["r", "d", "l", "u"].map(|way| (0..32).map_while(|frame| decode(&folder.join(format!("{n}_{way}_{frame}.png"))).ok()).collect::<Vec<_>>());
+                    let cell = ways.iter().flatten().next().map(|frame| frame.size);
+                    let most = ways.iter().map(Vec::len).max().unwrap_or(0);
+                    let walking = cell.map(|[wide, high]| {
+                        let mut sheet = egui::ColorImage::filled([wide * most, high * 4], Color32::TRANSPARENT);
+                        for (row, frames) in ways.iter().enumerate() {
+                            for (column, frame) in frames.iter().enumerate().filter(|(_, frame)| frame.size == [wide, high]) {
+                                for y in 0..high {
+                                    let to = (row * high + y) * sheet.size[0] + column * wide;
+                                    sheet.pixels[to..to + wide].copy_from_slice(&frame.pixels[y * wide..(y + 1) * wide]);
+                                }
+                            }
+                        }
+                        (ctx.load_texture(format!("splash walk {n}"), sheet, egui::TextureOptions::LINEAR), ways.each_ref().map(Vec::len), most)
+                    });
+                    let still = decode(&folder.join(format!("{n}.png"))).ok().map(|image| ctx.load_texture(format!("splash {n}"), image, egui::TextureOptions::LINEAR));
+                    (walking.is_some() || still.is_some()).then_some(Walker { walking, still })
                 })
                 .collect()
         });
@@ -256,19 +271,23 @@ impl Menus {
                 2 => Vec2::new(half - side * part, half),
                 _ => Vec2::new(-half, half - side * part),
             };
-            let frames = &picture.walking[edge as usize];
-            match (frames.is_empty(), &picture.still) {
+            let walk = picture.walking.as_ref().filter(|(_, frames, _)| frames[edge as usize] > 0);
+            match (walk, &picture.still) {
                 // its walk the way this side goes, fifteen pictures a second, drawn larger as the model has room round it
-                (false, _) => {
-                    let frame = &frames[(time * 15.0) as usize % frames.len()];
-                    painter.image(frame.id(), egui::Rect::from_center_size(centre + at, Vec2::splat(size * 1.7)), whole, tint);
+                (Some((sheet, frames, most)), _) => {
+                    let frame = (time * 15.0) as usize % frames[edge as usize];
+                    let part = egui::Rect::from_min_size(
+                        egui::pos2(frame as f32 / *most as f32, edge as f32 / 4.0),
+                        Vec2::new(1.0 / *most as f32, 0.25),
+                    );
+                    painter.image(sheet.id(), egui::Rect::from_center_size(centre + at, Vec2::splat(size * 1.7)), part, tint);
                 }
-                (true, Some(still)) => {
+                (None, Some(still)) => {
                     // a step every third of a second, up and down
                     let hop = (time * 9.4 + n as f32 * 1.7).sin().abs() * size * 0.10;
                     painter.image(still.id(), egui::Rect::from_center_size(centre + at - Vec2::new(0.0, hop), Vec2::splat(size)), whole, tint);
                 }
-                (true, None) => {}
+                (None, None) => {}
             }
         }
         if !text.is_empty() {

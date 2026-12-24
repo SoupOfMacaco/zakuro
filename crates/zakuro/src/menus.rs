@@ -100,7 +100,7 @@ pub struct Menus {
     icons: HashMap<PathBuf, egui::TextureHandle>,
     background: Background,
     /// PSMD-port: the pictures that walk round a square while a game boots (see splash), none b4 they're looked for
-    splash: Option<Vec<egui::TextureHandle>>,
+    splash: Option<Vec<Walker>>,
 }
 
 /// the room the player is in, as the multiplayer window shows it
@@ -134,6 +134,14 @@ pub struct OfferView {
 }
 
 /// the picture behind the library, decoded away from the UI
+/// PSMD-port: one of the pictures that walk round a square while a game boots (see Menus::splash)
+struct Walker {
+    /// its walk to the right, down, to the left and up
+    walking: [Vec<egui::TextureHandle>; 4],
+    /// one picture for every way, when it has no walk
+    still: Option<egui::TextureHandle>,
+}
+
 #[derive(Default)]
 struct Background {
     /// the file shown or being read
@@ -213,10 +221,14 @@ impl Menus {
         }
         let pictures = self.splash.get_or_insert_with(|| {
             let Some(folder) = folder else { return Vec::new() };
+            let load = |name: String| decode(&folder.join(&name)).ok().map(|image| ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
             (1..=8)
-                .map_while(|n| decode(&folder.join(format!("{n}.png"))).ok())
-                .enumerate()
-                .map(|(n, image)| ctx.load_texture(format!("splash {n}"), image, egui::TextureOptions::LINEAR))
+                .map_while(|n| {
+                    // walking each way, n_r_0.png, n_r_1.png... for right, down, left and up, or one picture for all
+                    let walking = ["r", "d", "l", "u"].map(|way| (0..64).map_while(|frame| load(format!("{n}_{way}_{frame}.png"))).collect::<Vec<_>>());
+                    let still = load(format!("{n}.png"));
+                    (walking.iter().any(|frames| !frames.is_empty()) || still.is_some()).then_some(Walker { walking, still })
+                })
                 .collect()
         });
         let text = std::env::var("ZAKURO_SPLASH_TEXT").unwrap_or_default();
@@ -244,10 +256,20 @@ impl Menus {
                 2 => Vec2::new(half - side * part, half),
                 _ => Vec2::new(-half, half - side * part),
             };
-            // a step every third of a second, up and down
-            let hop = (time * 9.4 + n as f32 * 1.7).sin().abs() * size * 0.10;
-            let place = egui::Rect::from_center_size(centre + at - Vec2::new(0.0, hop), Vec2::splat(size));
-            painter.image(picture.id(), place, whole, tint);
+            let frames = &picture.walking[edge as usize];
+            match (frames.is_empty(), &picture.still) {
+                // its walk the way this side goes, twelve pictures a second, drawn larger as the model has room round it
+                (false, _) => {
+                    let frame = &frames[(time * 12.0) as usize % frames.len()];
+                    painter.image(frame.id(), egui::Rect::from_center_size(centre + at, Vec2::splat(size * 1.7)), whole, tint);
+                }
+                (true, Some(still)) => {
+                    // a step every third of a second, up and down
+                    let hop = (time * 9.4 + n as f32 * 1.7).sin().abs() * size * 0.10;
+                    painter.image(still.id(), egui::Rect::from_center_size(centre + at - Vec2::new(0.0, hop), Vec2::splat(size)), whole, tint);
+                }
+                (true, None) => {}
+            }
         }
         if !text.is_empty() {
             let below = centre + Vec2::new(0.0, side / 2.0 + size);

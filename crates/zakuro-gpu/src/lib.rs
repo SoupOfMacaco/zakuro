@@ -2387,6 +2387,7 @@ mod tests {
 /// ZAKURO_GPU for the one that draws, ZAKURO_SHOW_GPU for the one that shows (ZAKURO_GPU too when that's not set)
 /// a laptop w/ two has the faster one's presents held to 30 a second on battery, drawn on it and shown thru the other
 /// the game shows all its frames
+#[cfg(feature = "vulkan")]
 pub(crate) fn named_gpu(properties: &ash::vk::PhysicalDeviceProperties, shows: bool) -> bool {
     let named = |variable: &str| std::env::var(variable).ok().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty());
     let wanted = match shows {

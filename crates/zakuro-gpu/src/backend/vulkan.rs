@@ -108,6 +108,8 @@ pub struct VulkanPresenter {
     shared: Option<Arc<SharedDevice>>,
     /// does a present wait for the display, like FIFO does
     waits: bool,
+    /// PSMD-port: the screens are shown on another GPU than the one that draws them
+    crosses: bool,
 
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
@@ -185,7 +187,15 @@ impl VulkanPresenter {
         // the renderer draws on this device too when it can,
         // so the screens it draws get shown from its images instead of copied out and back up again,
         // ZAKURO_COPY_SCREENS keeps the copies
-        let copy = std::env::var_os("ZAKURO_COPY_SCREENS").is_some();
+        // PSMD-port: nor when ZAKURO_SHOW_GPU has the screens shown on another GPU than the one that draws: the renderer
+        // then picks its own (see SharedDevice::new) and the screens are copied across
+        let own_type = unsafe { instance.get_physical_device_properties(physical_device) }.device_type;
+        let crosses = std::env::var_os("ZAKURO_SHOW_GPU").is_some()
+            && own_type != vk::PhysicalDeviceType::DISCRETE_GPU
+            && unsafe { instance.enumerate_physical_devices() }.unwrap_or_default().into_iter().any(|other| {
+                other != physical_device && unsafe { instance.get_physical_device_properties(other) }.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+            });
+        let copy = crosses || std::env::var_os("ZAKURO_COPY_SCREENS").is_some();
         let swapchain_extension = [ash::khr::swapchain::NAME.as_ptr()];
         let shared = if copy || !can_render(&instance, physical_device, queue_family) {
             None
@@ -392,6 +402,7 @@ impl VulkanPresenter {
             gpu_sets,
             shared: ManuallyDrop::into_inner(shared),
             waits: true,
+            crosses,
             command_pool,
             command_buffers,
             image_available,
@@ -599,6 +610,11 @@ impl VulkanPresenter {
     /// does a present wait for the display, instead of handing the frame over and moving on
     pub fn waits_for_display(&self) -> bool {
         self.waits
+    }
+
+    /// PSMD-port: are the screens shown on another GPU than the one that draws them, copied across
+    pub fn crosses(&self) -> bool {
+        self.crosses
     }
 
     /// what a screen gets drawn from this frame, pixels uploaded to its own image or one of the renderer's images the frame's set points at
@@ -1047,6 +1063,8 @@ fn pick_device(
                 vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
                 _ => 1,
             };
+            // PSMD-port: ZAKURO_GPU=<part of a name> takes that GPU b4 any other
+            let score = score + 10 * crate::named_gpu(&properties, true) as u32;
             if best.is_none_or(|(_, _, current)| score > current) {
                 best = Some((device, index as u32, score));
             }

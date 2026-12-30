@@ -2382,3 +2382,21 @@ mod tests {
         assert_eq!(&memory.0[0x200..start], &[0; 6], "nothing before where it starts");
     }
 }
+
+/// PSMD-port: is this the GPU a variable names, by a part of its name whatever the case ("radeon", "nvidia"):
+/// ZAKURO_GPU for the one that draws, ZAKURO_SHOW_GPU for the one that shows (ZAKURO_GPU too when that's not set)
+/// a laptop w/ two has the faster one's presents held to 30 a second on battery, drawn on it and shown thru the other
+/// the game shows all its frames
+pub(crate) fn named_gpu(properties: &ash::vk::PhysicalDeviceProperties, shows: bool) -> bool {
+    let named = |variable: &str| std::env::var(variable).ok().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty());
+    let wanted = match shows {
+        true => named("ZAKURO_SHOW_GPU").or_else(|| named("ZAKURO_GPU")),
+        false => named("ZAKURO_GPU"),
+    };
+    let Some(wanted) = wanted else { return false };
+    // "integrated" is whichever GPU is built into the processor, whatever its name
+    if wanted == "integrated" {
+        return properties.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU;
+    }
+    properties.device_name_as_c_str().is_ok_and(|name| name.to_string_lossy().to_lowercase().contains(&wanted))
+}

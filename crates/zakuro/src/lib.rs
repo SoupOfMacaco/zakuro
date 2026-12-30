@@ -654,6 +654,7 @@ impl App {
     /// the console's settings for a game, from the command line and the settings it plays w/
     fn config(&self, settings: &Settings) -> Config {
         let interpret = self.options.interpreter || !settings.recompiled;
+        let crosses = self.backend.as_ref().is_some_and(Backend::crosses);
         Config {
             new3ds: self.options.new3ds,
             data_dir: self.data_dir.clone(),
@@ -670,7 +671,17 @@ impl App {
                 .filter_map(|(id, names)| Some((u64::from_str_radix(id, 16).ok()?, names.clone())))
                 .collect(),
             resolution: settings.resolution,
-            device: self.backend.as_ref().and_then(Backend::shared_device),
+            // PSMD-port: shown on another GPU than the one that draws (a laptop on battery, see main), the renderer gets a
+            // device of its own of the kind a presenter shares, so it draws the pictures in between too, copied across
+            device: match self.backend.as_ref().and_then(Backend::shared_device) {
+                Some(shared) => Some(shared),
+                None if crosses => zakuro_gpu::SharedDevice::new()
+                    .inspect_err(|error| log::warn!("no device of its own for the renderer, {error}"))
+                    .ok()
+                    .map(std::sync::Arc::new),
+                None => None,
+            },
+            copies: crosses,
             username: self.nickname(),
             console_id: settings.console_id,
             slider_3d: settings.slider_3d(),

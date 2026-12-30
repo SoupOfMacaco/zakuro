@@ -82,6 +82,14 @@ impl Backend {
         }
     }
 
+    /// PSMD-port: are the screens shown on another GPU than the one that draws them
+    pub fn crosses(&self) -> bool {
+        match self {
+            Backend::Vulkan(presenter) => presenter.crosses(),
+            _ => false,
+        }
+    }
+
     /// the Vulkan presenter's device, for the renderer to draw on so the screens get shown straight from it, when the two can share one
     pub fn shared_device(&self) -> Option<std::sync::Arc<SharedDevice>> {
         match self {

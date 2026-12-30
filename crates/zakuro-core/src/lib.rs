@@ -64,6 +64,9 @@ pub struct Config {
     pub resolution: u32,
     /// the Vulkan presenter's device, to draw on and show the screens straight from when it can
     pub device: Option<std::sync::Arc<zakuro_gpu::SharedDevice>>,
+    /// PSMD-port: the device is the renderer's own, the presenter shows the screens on another GPU and takes them copied
+    /// out of this one, the pictures in between too
+    pub copies: bool,
     /// console clock start in millis since 1900, host time when none, a fixed one makes runs repeat exactly
     pub clock: Option<u64>,
     /// draw a picture between every two for titles drawing every other refresh (see System::pace)
@@ -100,6 +103,7 @@ impl Default for Config {
             enhancements: std::collections::BTreeMap::new(),
             resolution: 1,
             device: None,
+            copies: false,
             clock: None,
             interpolate: false,
             username: "Zakuro".into(),
@@ -163,6 +167,11 @@ pub struct System {
     pub lcd_force_black: bool,
     /// the scaled picture each screen had at the last present, it goes up at the next once the GPU had a frame to draw it
     showing: [Option<zakuro_gpu::ScreenRef>; 3],
+    /// PSMD-port: the picture read back for each screen at the last present (its own, and the one in between), when the
+    /// screens are shown on another GPU (see Config::copies)
+    copied: [[Option<(zakuro_gpu::ScreenRef, zakuro_gpu::Picture)>; 2]; 3],
+    /// PSMD-port: the frame the bottom screen was last read back at
+    copied_bottom: u64,
     /// frame interpolation's refresh count
     pacing: Pacing,
     /// the dynamic module loader's state
@@ -265,6 +274,8 @@ impl System {
             services_seen: BTreeSet::new(),
             lcd_force_black: false,
             showing: [None, None, None],
+            copied: Default::default(),
+            copied_bottom: 0,
             pacing: Pacing::default(),
             cro: cro::CroManager::default(),
             camera: None,
@@ -1186,6 +1197,36 @@ impl System {
     fn read_scaled(&mut self, screen: zakuro_common::Screen, right: bool) -> Screen {
         let (width, height) = (screen.width(), screen.height());
         let scale = self.gpu.scale();
+        // PSMD-port: shown on another GPU, the picture comes read back from the one that drew it, the one in between
+        // on the refreshes that show one
+        if self.config.copies && self.gpu.shows_directly() {
+            if let Some(now) = self.screen_ref(screen, right) {
+                let index = match screen {
+                    _ if right => 2,
+                    zakuro_common::Screen::Top => 0,
+                    zakuro_common::Screen::Bottom => 1,
+                };
+                // the one read last time, when the screen still has the same picture: a screen that stands still is
+                // read back once, not sixty times a second
+                let wanted = self.pacing.between as usize;
+                // the bottom screen is read every fourth refresh: its map and buttons change little, and reading it each
+                // time took as long again as the top one, w/ which the game no longer showed every frame
+                let lately = index == 1 && self.frames.wrapping_sub(self.copied_bottom) < 4;
+                let kept = self.copied[index][wanted].as_ref().or(self.copied[index][1 - wanted].as_ref().filter(|_| lately));
+                if let Some((image, scale)) = kept.filter(|(of, _)| *of == now || lately).map(|(_, picture)| picture.clone()) {
+                    return (image, width * scale, height * scale);
+                }
+                let between = self.pacing.between.then(|| self.gpu.upright_picture(now, true)).flatten();
+                if let Some((image, scale)) = between.or_else(|| self.gpu.upright_picture(now, false)) {
+                    self.copied[index][wanted] = Some((now, (image.clone(), scale)));
+                    if index == 1 {
+                        self.copied_bottom = self.frames;
+                        self.copied[index][1 - wanted] = None;
+                    }
+                    return (image, width * scale, height * scale);
+                }
+            }
+        }
         if let Some(scaled) = self.scaled_screen(screen, right) {
             return scaled;
         }
@@ -1226,7 +1267,7 @@ impl System {
     }
 
     fn gpu_picture(&mut self, screen: zakuro_common::Screen, right: bool) -> Option<zakuro_gpu::GpuScreen> {
-        if !self.gpu.shows_directly() {
+        if !self.gpu.shows_directly() || self.config.copies {
             return None;
         }
         let now = self.screen_ref(screen, right)?;

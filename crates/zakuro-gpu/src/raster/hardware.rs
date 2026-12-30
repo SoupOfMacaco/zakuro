@@ -1706,6 +1706,8 @@ pub struct Hardware {
     barriers: u64,
     /// was anything that writes memory recorded since the last barrier, w/o that another one adds nothing
     unfenced: bool,
+    /// PSMD-port: the buffers the last pictures were read back into, kept for the next (see upright_pixels)
+    read_into: Vec<Buffer>,
     renderings: u64,
     draws: u64,
     /// the pipelines compiled b4, kept on disk between runs, so a combination of fragment stages seen once doesn't stall again
@@ -1945,6 +1947,7 @@ impl Hardware {
                     }),
                 barriers: 0,
                 unfenced: true,
+                read_into: Vec::new(),
                 renderings: 0,
                 draws: 0,
                 pipeline_cache,
@@ -5067,7 +5070,13 @@ impl Hardware {
         };
         let image = upright.ok_or("nothing upright")?.image.image;
         let (width, height) = (rows * self.scale, row_pixels * self.scale);
-        let buffer = self.buffer(u64::from(width * height * 4), vk::BufferUsageFlags::TRANSFER_DST, true)?;
+        // PSMD-port: the buffer of the last read when it's the size, a presenter on another GPU reads every picture shown
+        // and a buffer made and freed each time took a millisecond and a half of each
+        let bytes = u64::from(width * height * 4);
+        let buffer = match self.read_into.iter().position(|kept| kept.size == bytes) {
+            Some(kept) => self.read_into.swap_remove(kept),
+            None => self.buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, true)?,
+        };
         self.begin()?;
         self.end_rendering();
         self.unfenced = true;
@@ -5094,8 +5103,13 @@ impl Hardware {
                 self.device.invalidate_mapped_memory_ranges(&range).map_err(vk_error("invalidate memory"))?;
             }
             let pixels = std::slice::from_raw_parts(buffer.mapped, (width * height * 4) as usize).to_vec();
-            self.device.destroy_buffer(buffer.buffer, None);
-            self.device.free_memory(buffer.memory, None);
+            // one a size the screens come in, the oldest goes when there are more
+            self.read_into.push(buffer);
+            if self.read_into.len() > 3 {
+                let old = self.read_into.remove(0);
+                self.device.destroy_buffer(old.buffer, None);
+                self.device.free_memory(old.memory, None);
+            }
             Ok((pixels, width))
         }
     }
@@ -6111,10 +6125,12 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
             continue;
         }
         let rank = match properties.device_type {
-            vk::PhysicalDeviceType::DISCRETE_GPU => 0,
-            vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-            _ => 2,
+            vk::PhysicalDeviceType::DISCRETE_GPU => 10,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => 11,
+            _ => 12,
         };
+        // PSMD-port: ZAKURO_GPU=<part of a name> takes that GPU b4 any other
+        let rank = if crate::named_gpu(&properties, false) { 0 } else { rank };
         if best.is_none_or(|(best, ..)| rank < best) {
             best = Some((rank, device, family as u32));
         }

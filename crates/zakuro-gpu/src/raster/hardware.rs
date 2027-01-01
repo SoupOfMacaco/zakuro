@@ -1903,10 +1903,19 @@ impl Hardware {
                     let heaps = &memory_types.memory_heaps[..memory_types.memory_heap_count as usize];
                     let local = heaps.iter().filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|heap| heap.size);
                     let local = local.max().unwrap_or(1 << 30);
-                    match properties.device_type {
+                    let budget = match properties.device_type {
                         vk::PhysicalDeviceType::INTEGRATED_GPU => (local / 4).min(2 << 30),
+                        // PSMD-port: less than a third of a GPU of 4 GiB or under. Half of it (2 GiB) plus the surfaces
+                        // drawn at four times the res, the game's own textures and whatever else is on screen went past
+                        // the 4 GiB an hour into Super Mystery Dungeon w/ its pack, what didn't fit was moved to the
+                        // computer's memory and a frame that took 2.5 ms of the GPU took 84
+                        _ if local <= (9 << 29) => local / 16 * 5,
                         _ => (local / 2).min(4 << 30),
-                    }
+                    };
+                    // ZAKURO_PACK_MB sets it by hand
+                    let budget = std::env::var("ZAKURO_PACK_MB").ok().and_then(|megabytes| megabytes.parse::<u64>().ok()).map_or(budget, |megabytes| megabytes << 20);
+                    log::info!("up to {} MiB of the GPU's memory for the texture pack's pictures", budget >> 20);
+                    budget
                 },
                 replaced_most: (properties.limits.max_memory_allocation_count / 2).min(4096) as usize,
                 replacing: (std::time::Duration::ZERO, 0),
